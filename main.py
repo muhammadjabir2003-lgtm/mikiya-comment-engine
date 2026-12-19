@@ -1,169 +1,248 @@
+import asyncio
+from collections import deque
 import hashlib
 import json
 import os
 import random
 import sqlite3
 import urllib.request
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
+import httpx
 
 DB_PATH = os.getenv("DB_PATH", "mikiya_engine.db")
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
+META_VERIFY_TOKEN = os.getenv("META_VERIFY_TOKEN", "mikiya_verify_token")
+META_PAGE_ACCESS_TOKEN = os.getenv("META_PAGE_ACCESS_TOKEN", "")
+FB_PAGE_ID = os.getenv("FB_PAGE_ID", "")
+ENGINE_BASE_URL = os.getenv(
+    "ENGINE_BASE_URL", "http://127.0.0.1:10000"
+)
+DELAY_SECONDS = 5
 
 app = FastAPI(title="Mikiya TV Dynamic Comment Engine")
 
 conn = sqlite3.connect(DB_PATH, check_same_thread=False)
-conn.execute("""
-CREATE TABLE IF NOT EXISTS post_contexts (
-    post_id TEXT PRIMARY KEY,
-    post_text TEXT NOT NULL,
-    post_type TEXT DEFAULT 'general',
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+conn.execute(
+    """
+    CREATE TABLE IF NOT EXISTS post_contexts (
+        post_id TEXT PRIMARY KEY,
+        post_text TEXT NOT NULL,
+        post_type TEXT DEFAULT 'general'
+    )
+    """
 )
-""")
-conn.execute("""
-CREATE TABLE IF NOT EXISTS comment_replies (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    dedupe_key TEXT UNIQUE NOT NULL,
-    post_id TEXT NOT NULL,
-    user_id TEXT NOT NULL,
-    comment_id TEXT NOT NULL,
-    intent TEXT NOT NULL,
-    reply_text TEXT NOT NULL,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+conn.execute(
+    """
+    CREATE TABLE IF NOT EXISTS seen_comments (
+        comment_id TEXT PRIMARY KEY,
+        post_id TEXT,
+        user_id TEXT,
+        reply TEXT
+    )
+    """
 )
-""")
 conn.commit()
 
-REPLY_BANK = {
-    "question": [
-        "Tambaya mai kyau! Mun lura da abin da ka/kika rubuta a kan wannan post ɗin — za mu ɗora ƙarin bayani nan ba da daɗewa ba.",
-        "Gaskiya ka/kin kawo batu mai muhimmanci; ga yadda abin yake a taƙaice.",
-    ],
-    "agreement_hype": [
-        "Gaskiya ɗin nan! Kai ka/kin gane abin da muke nufi 🔥",
-        "Haka ne fa! Mun gode da goyon baya da tsokaci 👏",
-    ],
-    "debate_disagree": [
-        "Akwai banbancin ra'ayi a ciki — me ya sa ka/kika ga haka? 🤔",
-        "Wannan ce fa fa'idar tattaunawa; mu ji ra'ayin sauran mutane.",
-    ],
-    "joke_banter": [
-        "Kai! Wannan barkwancin ya yi zafi 😂",
-        "Ku ji wannan mutumin fa 😅 ya kawo dariya a taron.",
-    ],
-}
+comment_queue: deque[dict] = deque()
+worker_task: asyncio.Task | None = None
 
-class PostUpsert(BaseModel):
+
+class PostContext(BaseModel):
     post_id: str
     post_text: str
     post_type: str = "general"
 
-class IncomingComment(BaseModel):
+
+class CommentSimulation(BaseModel):
     post_id: str
     user_id: str
     comment_id: str
     comment_text: str
-    post_text: str | None = None
-    post_type: str | None = None
+    post_text: str = "Shirin Mikiya TV"
+    post_type: str = "video"
 
-def dedupe_key(post_id: str, user_id: str) -> str:
-    return hashlib.sha256(f"{post_id}:{user_id}".encode("utf-8")).hexdigest()
 
-def classify_comment(comment_text: str) -> str:
-    t = comment_text.lower()
-    if "?" in t or any(w in t for w in ["yaya", "me ya sa", "wane", "ina", "how", "why", "what"]):
-        return "question"
-    if any(w in t for w in ["haha", "lol", "😂", "🤣", "barkwanci", "tsokana"]):
-        return "joke_banter"
-    if any(w in t for w in ["a'a", "ba haka", "karya", "disagree", "wrong", "ban yarda"]):
-        return "debate_disagree"
-    return "agreement_hype"
+def build_hausa_reply(comment_text: str, post_text: str) -> str:
+    text = comment_text.strip()
+    if OPENAI_API_KEY:
+        try:
+            req_body = json.dumps(
+                {
+                    "model": "gpt-4o-mini",
+                    "messages": [
+                        {
+                            "role": "system",
+                            "content": (
+                                "Kai mataimakin shafin Mikiya TV ne. "
+                                "Amsa comments cikin Hausa mai ladabi, gajere, "
+                                "kuma mai jan hankali."
+                            ),
+                        },
+                        {
+                            "role": "user",
+                            "content": f"Post: {post_text}\nComment: {text}",
+                        },
+                    ],
+                }
+            ).encode("utf-8")
+            req = urllib.request.Request(
+                "https://api.openai.com/v1/chat/completions",
+                data=req_body,
+                headers={
+                    "Authorization": f"Bearer {OPENAI_API_KEY}",
+                    "Content-Type": "application/json",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                content = data["choices"][0]["message"]["content"].strip()
+                if content:
+                    return content
+        except Exception as exc:
+            print(f"OpenAI fallback: {exc}")
 
-def classify_with_llm_or_fallback(post_text: str, comment_text: str) -> tuple[str, str | None]:
-    if not OPENAI_API_KEY:
-        return classify_comment(comment_text), None
+    fallbacks = [
+        "Mun gode sosai da tsokacinka! Ci gaba da bibiyar Mikiya TV.",
+        "Madalla! Ra'ayinka yana da muhimmanci a gare mu.",
+        "Na gode da wannan sharhi, Allah ya saka da alheri.",
+    ]
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    idx = int(digest[:2], 16) % len(fallbacks)
+    return fallbacks[idx] + (" " if random.random() < 0.0 else "")
 
-    prompt = (
-        "Kai mataimakin Mikiya TV ne. Karanta post da comment sannan ka fitar da JSON kawai: "
-        '{"intent":"question|agreement_hype|debate_disagree|joke_banter","reply":"amsa a Hausa"}.\n'
-        f"POST: {post_text}\nCOMMENT: {comment_text}"
-    )
-    payload = {
-        "model": "gpt-4o-mini",
-        "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0.4,
-    }
-    req = urllib.request.Request(
-        "https://api.openai.com/v1/chat/completions",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {OPENAI_API_KEY}",
-            "Content-Type": "application/json",
-        },
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=8) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            content = data["choices"][0]["message"]["content"]
-            parsed = json.loads(content)
-            intent = parsed.get("intent", "agreement_hype")
-            if intent not in REPLY_BANK:
-                intent = "agreement_hype"
-            return intent, parsed.get("reply")
-    except Exception:
-        return classify_comment(comment_text), None
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "engine": "mikiya-dynamic-comment-engine"}
+    return {"status": "ok", "queue_size": len(comment_queue)}
+
 
 @app.post("/posts/upsert")
-def upsert_post(post: PostUpsert):
-    conn.execute("""
+def upsert_post(ctx: PostContext):
+    conn.execute(
+        """
         INSERT INTO post_contexts (post_id, post_text, post_type)
         VALUES (?, ?, ?)
         ON CONFLICT(post_id) DO UPDATE SET
             post_text = excluded.post_text,
-            post_type = excluded.post_type,
-            updated_at = CURRENT_TIMESTAMP
-    """, (post.post_id, post.post_text, post.post_type))
+            post_type = excluded.post_type
+        """,
+        (ctx.post_id, ctx.post_text, ctx.post_type),
+    )
     conn.commit()
-    return {"status": "saved", "post_id": post.post_id}
+    return {"status": "saved", "post_id": ctx.post_id}
+
 
 @app.post("/simulate/comment")
-def process_comment(event: IncomingComment):
-    key = dedupe_key(event.post_id, event.user_id)
-    cur = conn.cursor()
-    cur.execute("SELECT reply_text, intent FROM comment_replies WHERE dedupe_key = ?", (key,))
-    row = cur.fetchone()
+def simulate_comment(item: CommentSimulation):
+    row = conn.execute(
+        "SELECT reply FROM seen_comments WHERE comment_id = ?",
+        (item.comment_id,),
+    ).fetchone()
     if row:
-        return {"status": "skipped_duplicate", "reply": row[0], "intent": row[1]}
+        return {"status": "skipped_duplicate", "reply": row[0]}
 
-    if event.post_text:
-        upsert_post(PostUpsert(
-            post_id=event.post_id,
-            post_text=event.post_text,
-            post_type=event.post_type or "general",
-        ))
-    cur.execute("SELECT post_text, post_type FROM post_contexts WHERE post_id = ?", (event.post_id,))
-    post_row = cur.fetchone()
-    post_context = post_row[0] if post_row else ""
+    ctx_row = conn.execute(
+        "SELECT post_text FROM post_contexts WHERE post_id = ?",
+        (item.post_id,),
+    ).fetchone()
+    post_text = ctx_row[0] if ctx_row else item.post_text
 
-    intent, llm_reply = classify_with_llm_or_fallback(post_context, event.comment_text)
-    reply = llm_reply.strip() if llm_reply else random.choice(REPLY_BANK[intent])
-
-    cur.execute("""
-        INSERT INTO comment_replies (dedupe_key, post_id, user_id, comment_id, intent, reply_text)
-        VALUES (?, ?, ?, ?, ?, ?)
-    """, (key, event.post_id, event.user_id, event.comment_id, intent, reply))
+    reply = build_hausa_reply(item.comment_text, post_text)
+    conn.execute(
+        """
+        INSERT INTO seen_comments (comment_id, post_id, user_id, reply)
+        VALUES (?, ?, ?, ?)
+        """,
+        (item.comment_id, item.post_id, item.user_id, reply),
+    )
     conn.commit()
+    return {"status": "replied", "reply": reply}
 
-    return {
-        "status": "replied_once",
-        "post_id": event.post_id,
-        "has_post_context": bool(post_context),
-        "intent": intent,
-        "reply": reply,
-    }
+
+async def post_reply_to_facebook(comment_id: str, message: str) -> None:
+    if not PAGE_ACCESS_TOKEN:
+        return
+    url = f"https://graph.facebook.com/v21.0/{comment_id}/comments"
+    async with httpx.AsyncClient(timeout=30) as client:
+        resp = await client.post(
+            url,
+            params={"access_token": PAGE_ACCESS_TOKEN},
+            json={"message": message},
+        )
+        resp.raise_for_status()
+
+
+async def queue_worker() -> None:
+    while True:
+        if not comment_queue:
+            await asyncio.sleep(1)
+            continue
+
+        item = comment_queue.popleft()
+        try:
+            async with httpx.AsyncClient(timeout=30) as client:
+                resp = await client.post(
+                    f"{ENGINE_BASE_URL}/simulate/comment",
+                    json=item["payload"],
+                )
+                resp.raise_for_status()
+                data = resp.json()
+
+            if data.get("status") != "skipped_duplicate" and data.get("reply"):
+                await post_reply_to_facebook(item["comment_id"], data["reply"])
+        except Exception as exc:
+            print(f"Worker error for {item.get('comment_id')}: {exc}")
+        finally:
+            await asyncio.sleep(DELAY_SECONDS)
+
+
+@app.on_event("startup")
+async def startup_event() -> None:
+    global worker_task
+    if worker_task is None:
+        worker_task = asyncio.create_task(queue_worker())
+
+
+@app.get("/webhook/meta")
+async def verify_webhook(
+    hub_mode: str = Query(alias="hub.mode", default=""),
+    hub_verify_token: str = Query(alias="hub.verify_token", default=""),
+    hub_challenge: str = Query(alias="hub.challenge", default=""),
+):
+    if hub_mode == "subscribe" and hub_verify_token == VERIFY_TOKEN:
+        return PlainTextResponse(content=hub_challenge, status_code=200)
+    raise HTTPException(status_code=403, detail="Verification failed")
+
+
+@app.post("/webhook/meta")
+async def receive_webhook(request: Request):
+    body = await request.json()
+    for entry in body.get("entry", []):
+        for change in entry.get("changes", []):
+            value = change.get("value", {})
+            comment_id = value.get("comment_id")
+            message = value.get("message")
+            post_id = value.get("post_id", "mikiya_post_01")
+            from_data = value.get("from", {})
+            user_id = from_data.get("id", "unknown_user")
+
+            if not comment_id or not message or user_id == FB_PAGE_ID:
+                continue
+
+            comment_queue.append(
+                {
+                    "comment_id": comment_id,
+                    "payload": {
+                        "post_id": post_id,
+                        "user_id": user_id,
+                        "comment_id": comment_id,
+                        "comment_text": message,
+                        "post_text": "Shirin Mikiya TV",
+                        "post_type": "video",
+                    },
+                }
+            )
+    return {"status": "queued", "queue_size": len(comment_queue)}
